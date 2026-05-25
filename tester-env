@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Wekan - Tester Environment CLI
+# Usage: ./tester-env <command>
+# Commands: deploy, seed, verify, reset, stop, logs, status, help
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yml"
+PROJECT_NAME="wekan"
+APP_URL="http://localhost:3000"
+SEED_USERNAME="admin"
+SEED_EMAIL="admin@atlas.example.test"
+SEED_PASSWORD="WekanSeedAdmin!2026"
+
+# ---------------------------------------------------------------------------
+# deploy - Build from source, start MongoDB + Wekan, wait for app ready
+# ---------------------------------------------------------------------------
+cmd_deploy() {
+    echo "==> Building Wekan Docker image (Node 24, Meteor 3.4, editable source)..."
+    docker compose -f "${COMPOSE_FILE}" build --no-cache wekan
+
+    echo "==> Starting MongoDB 7 (replica set) + Wekan dev server..."
+    docker compose -f "${COMPOSE_FILE}" up -d
+
+    echo "==> Waiting for Meteor build + app startup (this may take 2-3 minutes)..."
+    local max_wait=300  # 5 minutes max
+    local waited=0
+    while [[ $waited -lt $max_wait ]]; do
+        if curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/ 2>/dev/null | grep -q "200"; then
+            echo "==> Wekan is running at http://localhost:3000"
+            echo "==> Sign up at http://localhost:3000/sign-up (first user becomes admin)"
+            return 0
+        fi
+        sleep 5
+        waited=$((waited + 5))
+        echo "    ... waiting (${waited}s)"
+    done
+    echo "ERROR: Wekan did not start within ${max_wait}s. Check logs with: ./tester-env logs"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# seed - Create deterministic admin account and realistic board data
+# ---------------------------------------------------------------------------
+cmd_seed() {
+    echo "==> Ensuring Wekan is responding at ${APP_URL}..."
+    if ! curl -s -o /dev/null -w "%{http_code}" "${APP_URL}/" 2>/dev/null | grep -q "200"; then
+        echo "ERROR: Wekan is not responding. Run './tester-env deploy' first."
+        return 1
+    fi
+
+    echo "==> Loading deterministic admin user and Atlas launch board via MongoDB..."
+    docker compose -f "${COMPOSE_FILE}" exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-seed.mongodb.js")"
+    echo "==> Seed complete. Login: ${SEED_USERNAME} / ${SEED_PASSWORD}"
+}
+
+# ---------------------------------------------------------------------------
+# verify - Assert deterministic seed data exists without browser access
+# ---------------------------------------------------------------------------
+cmd_verify() {
+    echo "==> Verifying deterministic seed data in MongoDB..."
+    docker compose -f "${COMPOSE_FILE}" exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-verify.mongodb.js")"
+    echo "==> Verify complete. Seeded board URL: ${APP_URL}/b/seedBoardAtlas/atlas-launch-readiness"
+}
+
+# ---------------------------------------------------------------------------
+# reset - Full teardown: stop containers, remove volumes, clean slate
+# ---------------------------------------------------------------------------
+cmd_reset() {
+    echo "==> Stopping and removing containers + volumes..."
+    docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+    # Also remove any orphan containers from previous runs
+    docker rm -f wekan-app wekan-db 2>/dev/null || true
+    docker volume rm wekan_wekan-db wekan_wekan-files wekan_wekan-db-dump 2>/dev/null || true
+    echo "==> Reset complete. Run 'deploy' to start fresh."
+}
+
+# ---------------------------------------------------------------------------
+# stop - Stop containers (preserves data volumes)
+# ---------------------------------------------------------------------------
+cmd_stop() {
+    echo "==> Stopping containers..."
+    docker compose -f "${COMPOSE_FILE}" stop
+    echo "==> Stopped. Data volumes preserved. Use 'deploy' to restart."
+}
+
+# ---------------------------------------------------------------------------
+# logs - Tail container logs
+# ---------------------------------------------------------------------------
+cmd_logs() {
+    docker compose -f "${COMPOSE_FILE}" logs --tail=100 -f
+}
+
+# ---------------------------------------------------------------------------
+# status - Show whether the app is running and on what port
+# ---------------------------------------------------------------------------
+cmd_status() {
+    echo "==> Wekan status:"
+    if docker compose -f "${COMPOSE_FILE}" ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null; then
+        echo ""
+        if curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/ 2>/dev/null | grep -q "200"; then
+            echo "    App is responding at http://localhost:3000"
+        else
+            echo "    App is NOT yet responding (may still be building)"
+        fi
+    else
+        echo "    No containers running."
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# help
+# ---------------------------------------------------------------------------
+cmd_help() {
+    echo "Wekan Tester Environment CLI"
+    echo ""
+    echo "Usage: ./tester-env <command>"
+    echo ""
+    echo "Commands:"
+    echo "  deploy   Build from source, start MongoDB + Wekan, wait for app ready"
+    echo "  seed     Create admin user and deterministic Atlas launch board data"
+    echo "  verify   Assert seeded user, board, lists, cards, labels, checklists exist"
+    echo "  reset    Full teardown: stop containers, remove ALL volumes (clean slate)"
+    echo "  stop     Stop containers (preserves data volumes)"
+    echo "  logs     Tail container logs"
+    echo "  status   Show whether the app is running and responding"
+    echo "  help     Show this message"
+    echo ""
+    echo "Credentials: admin / WekanSeedAdmin!2026 after './tester-env seed'"
+    echo "URL:         http://localhost:3000"
+    echo "Reset path:  ./tester-env reset && ./tester-env deploy && ./tester-env seed && ./tester-env verify"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+case "${1:-help}" in
+    deploy)  cmd_deploy ;;
+    seed)    cmd_seed ;;
+    verify)  cmd_verify ;;
+    reset)   cmd_reset ;;
+    stop)    cmd_stop ;;
+    logs)    cmd_logs ;;
+    status)  cmd_status ;;
+    help)    cmd_help ;;
+    *)
+        echo "Unknown command: ${1:-}"
+        cmd_help
+        exit 1
+        ;;
+esac
