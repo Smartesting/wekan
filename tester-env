@@ -7,7 +7,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yml"
-PROJECT_NAME="wekan"
+PROJECT_NAME="tester-env-wekan"
 APP_URL="http://localhost:3000"
 SEED_USERNAME="admin"
 SEED_EMAIL="admin@atlas.example.test"
@@ -18,10 +18,10 @@ SEED_PASSWORD="WekanSeedAdmin!2026"
 # ---------------------------------------------------------------------------
 cmd_deploy() {
     echo "==> Building Wekan Docker image (Node 24, Meteor 3.4, editable source)..."
-    docker compose -f "${COMPOSE_FILE}" build --no-cache wekan
+    docker compose -f "${COMPOSE_FILE}" -p "${PROJECT_NAME}" build --no-cache wekan
 
     echo "==> Starting MongoDB 7 (replica set) + Wekan dev server..."
-    docker compose -f "${COMPOSE_FILE}" up -d
+    docker compose -f "${COMPOSE_FILE}" -p "${PROJECT_NAME}" up -d
 
     echo "==> Waiting for Meteor build + app startup (this may take 2-3 minutes)..."
     local max_wait=300  # 5 minutes max
@@ -51,7 +51,7 @@ cmd_seed() {
     fi
 
     echo "==> Loading deterministic admin user and Atlas launch board via MongoDB..."
-    docker compose -f "${COMPOSE_FILE}" exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-seed.mongodb.js")"
+    docker compose -f "${COMPOSE_FILE}" -p "${PROJECT_NAME}" exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-seed.mongodb.js")"
     echo "==> Seed complete. Login: ${SEED_USERNAME} / ${SEED_PASSWORD}"
 }
 
@@ -60,7 +60,7 @@ cmd_seed() {
 # ---------------------------------------------------------------------------
 cmd_verify() {
     echo "==> Verifying deterministic seed data in MongoDB..."
-    docker compose -f "${COMPOSE_FILE}" exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-verify.mongodb.js")"
+    docker compose -f "${COMPOSE_FILE}" -p "${PROJECT_NAME}" exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-verify.mongodb.js")"
     echo "==> Verify complete. Seeded board URL: ${APP_URL}/b/seedBoardAtlas/atlas-launch-readiness"
 }
 
@@ -69,7 +69,7 @@ cmd_verify() {
 # ---------------------------------------------------------------------------
 cmd_reset() {
     echo "==> Stopping and removing containers + volumes..."
-    docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
+    docker compose -f "${COMPOSE_FILE}" -p "${PROJECT_NAME}" down -v 2>/dev/null || true
     # Also remove any orphan containers from previous runs
     docker rm -f wekan-app wekan-db 2>/dev/null || true
     docker volume rm wekan_wekan-db wekan_wekan-files wekan_wekan-db-dump 2>/dev/null || true
@@ -81,7 +81,7 @@ cmd_reset() {
 # ---------------------------------------------------------------------------
 cmd_stop() {
     echo "==> Stopping containers..."
-    docker compose -f "${COMPOSE_FILE}" stop
+    docker compose -f "${COMPOSE_FILE}" -p "${PROJECT_NAME}" stop
     echo "==> Stopped. Data volumes preserved. Use 'deploy' to restart."
 }
 
@@ -89,7 +89,7 @@ cmd_stop() {
 # logs - Tail container logs
 # ---------------------------------------------------------------------------
 cmd_logs() {
-    docker compose -f "${COMPOSE_FILE}" logs --tail=100 -f
+    docker compose -f "${COMPOSE_FILE}" -p "${PROJECT_NAME}" logs --tail=100 -f
 }
 
 # ---------------------------------------------------------------------------
@@ -97,7 +97,7 @@ cmd_logs() {
 # ---------------------------------------------------------------------------
 cmd_status() {
     echo "==> Wekan status:"
-    if docker compose -f "${COMPOSE_FILE}" ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null; then
+    if docker compose -f "${COMPOSE_FILE}" -p "${PROJECT_NAME}" ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null; then
         echo ""
         if curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/ 2>/dev/null | grep -q "200"; then
             echo "    App is responding at http://localhost:3000"
