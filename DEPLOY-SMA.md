@@ -12,21 +12,30 @@
 
 CLI: `./tester-env` (at repo root)
 
-Commands:
+Commands (every command honors `--run-id <id>` and `--port <port>`; flags win,
+`$RUN_ID`/`$PORT` env from `scripts/rl-env` is the fallback, defaults are
+`default` and `3000`):
 ```
-./tester-env deploy   # Build image, start MongoDB 7 replica set + Wekan, wait for ready
-./tester-env seed     # Create admin user and deterministic Atlas Launch Readiness board
-./tester-env verify   # Assert seed data integrity via MongoDB queries
-./tester-env reset    # Stop containers, remove all volumes (clean slate)
-./tester-env stop     # Stop containers (preserves data volumes)
-./tester-env logs     # Tail container logs
-./tester-env status   # Show container status and app responsiveness
+./tester-env deploy --run-id <id> --port <port>   # Build image, start MongoDB 7 replica set + Wekan, wait for ready at the requested port
+./tester-env seed --run-id <id> --port <port>     # Create admin user and deterministic Atlas Launch Readiness board
+./tester-env verify --run-id <id> --port <port>   # Assert seed data integrity via MongoDB queries
+./tester-env reset --run-id <id>                  # Stop owned containers, remove owned volumes (clean slate)
+./tester-env stop --run-id <id>                   # Stop owned containers (preserves data volumes)
+./tester-env logs --run-id <id>                   # Tail container logs
+./tester-env status --run-id <id> --port <port>   # Show container status and app responsiveness at the requested port
 ```
 
 Full reset-deploy-seed-verify cycle:
 ```
-./tester-env reset && ./tester-env deploy && ./tester-env seed && ./tester-env verify
+./tester-env reset --run-id <id> && ./tester-env deploy --run-id <id> --port <port> && ./tester-env seed --run-id <id> --port <port> && ./tester-env verify --run-id <id> --port <port>
 ```
+
+Run scoping: compose project `tester-env-wekan[-<run-id>]`, containers
+`tester-env-wekan-app[-<run-id>]` / `tester-env-wekan-db[-<run-id>]`, volumes
+scoped by project. The requested host port is published to container 3000 via
+`docker-compose.tester-env.yml` and baked into `ROOT_URL`; readiness is probed
+at that port and deploy fails instead of claiming success. Legacy fixed names
+(`wekan-app`/`wekan-db`, `wekan_*` volumes) are never touched.
 
 ## Build Method
 
@@ -34,8 +43,8 @@ Full reset-deploy-seed-verify cycle:
 - **Source:** Bind-mounted into wekan container for editable-source mutations
 - **App image:** Custom Dockerfile: `node:24.16.0` base, Meteor 3.4.1 installed via curl, `NODE_ENV=development` + `PUPPETEER_SKIP_DOWNLOAD=true`
 - **DB image:** `mongo:7` with replica set initialization
-- **Services:** wekan (port 3000), wekandb (port 27017)
-- **Volumes:** wekan-db, wekan-files, wekan-db-dump
+- **Services:** wekan (container 3000, published at the requested `--port`), wekandb (port 27017)
+- **Volumes:** wekan-db, wekan-files, wekan-db-dump (scoped per compose project)
 
 ## Runtime Fixups
 
@@ -49,7 +58,9 @@ Full reset-deploy-seed-verify cycle:
 
 - First deploy takes 2-3 minutes due to Meteor development build compilation
 - Hot-reload works for source edits after initial build (no rebuild needed for most mutations)
-- Container names are fixed (`wekan-app`, `wekan-db`); no `--run-id` isolation yet
+- Container names are run-scoped (`tester-env-wekan-app[-<run-id>]`,
+  `tester-env-wekan-db[-<run-id>]`) via `--run-id`; legacy fixed names
+  (`wekan-app`, `wekan-db`) are never created or removed by this CLI
 - No Docker-in-Docker; Meteor build runs inside the container at startup
 
 ## Credentials
@@ -60,9 +71,9 @@ Full reset-deploy-seed-verify cycle:
 
 ## URLs
 
-- **Local:** http://localhost:3000
-- **Browser MCP:** http://host.docker.internal:3000
-- **Sign up:** http://localhost:3000/sign-up (available before seed)
+- **Local:** http://localhost:<port> (requested `--port`; container stays 3000)
+- **Browser MCP:** http://host.docker.internal:<port>
+- **Sign up:** http://localhost:<port>/sign-up (available before seed)
 
 ## Seed Data — Atlas Launch Readiness
 

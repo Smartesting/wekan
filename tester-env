@@ -2,41 +2,103 @@
 set -euo pipefail
 
 # Wekan - Tester Environment CLI
-# Usage: ./tester-env <command>
+# Usage: ./tester-env <command> [--run-id <id>] [--port <port>]
 # Commands: deploy, seed, verify, reset, stop, logs, status, help
+#
+# Port/run contract (used by scripts/rl-env):
+# - The requested host port (--port flag, else $PORT env, else 3000) is the ONLY
+#   published host port (container port stays 3000), is baked into ROOT_URL
+#   unless TESTER_ENV_BROWSER_ORIGIN/TESTER_ENV_PUBLIC_ORIGIN override it, and
+#   is the endpoint the readiness probe checks. Deploy refuses (non-zero exit)
+#   instead of claiming success when that endpoint never answers.
+# - The compose project, container names, and volumes are scoped by the
+#   validated --run-id (else $RUN_ID env, else "default"), so reset/stop/seed/
+#   verify/status address exactly the owned run. Fixed legacy names
+#   (wekan-app/wekan-db, wekan_* volumes) are never touched.
 
+RUN_ID="${RUN_ID:-default}"
+PORT="${PORT:-3000}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-COMPOSE_FILE="${SCRIPT_DIR}/docker-compose.yml"
-PROJECT_NAME="wekan"
-APP_URL="http://localhost:3000"
+TESTER_ENV_PROJECT="${TESTER_ENV_PROJECT:-tester-env}"
+
 SEED_USERNAME="admin"
 SEED_EMAIL="admin@atlas.example.test"
 SEED_PASSWORD="WekanSeedAdmin!2026"
+
+validate_run_id() {
+    if ! [[ "${RUN_ID}" =~ ^[a-z0-9_.-]+$ ]]; then
+        echo "Error: --run-id must use only lowercase letters, numbers, dot, underscore, and dash: '${RUN_ID}'" >&2
+        return 1
+    fi
+}
+
+validate_port() {
+    if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || [[ "${PORT}" -lt 1 ]] || [[ "${PORT}" -gt 65535 ]]; then
+        echo "Error: --port must be an integer 1-65535: '${PORT}'" >&2
+        return 1
+    fi
+}
+
+refresh_names() {
+    local suffix=""
+    if [[ "${RUN_ID}" != "default" ]]; then
+        suffix="-${RUN_ID}"
+    fi
+    COMPOSE_PROJECT="tester-env-wekan${suffix}"
+    # IMAGE_TAG set by scripts/rl-env to a content-addressed tag so identical
+    # (baseline, patch-set) combos share an image. Manual invocations get :dev.
+    IMAGE_NAME="${IMAGE_TAG:-tester-env-wekan:dev}"
+    APP_URL="http://localhost:${PORT}"
+    WEKAN_APP_CONTAINER="tester-env-wekan-app${suffix}"
+    WEKAN_DB_CONTAINER="tester-env-wekan-db${suffix}"
+    HOST_PORT="${PORT}"
+    # Runtime canonical origin. Meteor bakes ROOT_URL into the served client, so
+    # it must be the origin the runner's browser really uses, otherwise the app
+    # redirects/DDP-connects to a host the browser container cannot reach:
+    #   TESTER_ENV_PUBLIC_ORIGIN (launcher tunnel) > TESTER_ENV_BROWSER_ORIGIN
+    #   (scripts/rl-env, e.g. http://172.17.0.1:<port>) > localhost for manual runs.
+    # Never baked into the image key: only patch bytes are hashed, not origins.
+    if [[ -n "${TESTER_ENV_PUBLIC_ORIGIN:-}" ]]; then
+        ROOT_URL="${TESTER_ENV_PUBLIC_ORIGIN%/}"
+    elif [[ -n "${TESTER_ENV_BROWSER_ORIGIN:-}" ]]; then
+        ROOT_URL="${TESTER_ENV_BROWSER_ORIGIN%/}"
+    else
+        ROOT_URL="http://localhost:${PORT}"
+    fi
+    export RUN_ID PORT HOST_PORT IMAGE_NAME WEKAN_APP_CONTAINER WEKAN_DB_CONTAINER ROOT_URL
+}
+
+compose() {
+    docker compose -p "${COMPOSE_PROJECT}" \
+        -f "${SCRIPT_DIR}/docker-compose.yml" \
+        -f "${SCRIPT_DIR}/docker-compose.tester-env.yml" \
+        "$@"
+}
 
 # ---------------------------------------------------------------------------
 # deploy - Build from source, start MongoDB + Wekan, wait for app ready
 # ---------------------------------------------------------------------------
 cmd_deploy() {
-    echo "==> Building Wekan Docker image (Node 24, Meteor 3.4, editable source)..."
-    docker compose -f "${COMPOSE_FILE}" build --no-cache wekan
+    echo "==> Building Wekan Docker image ${IMAGE_NAME} (Node 24, Meteor 3.4, editable source)..."
+    compose build --no-cache wekan
 
-    echo "==> Starting MongoDB 7 (replica set) + Wekan dev server..."
-    docker compose -f "${COMPOSE_FILE}" up -d
+    echo "==> Starting MongoDB 7 (replica set) + Wekan dev server (project ${COMPOSE_PROJECT}, host port ${PORT})..."
+    compose up -d
 
-    echo "==> Waiting for Meteor build + app startup (this may take 2-3 minutes)..."
+    echo "==> Waiting for Meteor build + app startup at ${APP_URL}/ (this may take 2-3 minutes)..."
     local max_wait=300  # 5 minutes max
     local waited=0
     while [[ $waited -lt $max_wait ]]; do
-        if curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/ 2>/dev/null | grep -q "200"; then
-            echo "==> Wekan is running at http://localhost:3000"
-            echo "==> Sign up at http://localhost:3000/sign-up (first user becomes admin)"
+        if curl -s -o /dev/null -w "%{http_code}" "${APP_URL}/" 2>/dev/null | grep -q "200"; then
+            echo "==> Wekan is running at ${APP_URL}"
+            echo "==> Sign up at ${APP_URL}/sign-up (first user becomes admin)"
             return 0
         fi
         sleep 5
         waited=$((waited + 5))
         echo "    ... waiting (${waited}s)"
     done
-    echo "ERROR: Wekan did not start within ${max_wait}s. Check logs with: ./tester-env logs"
+    echo "ERROR: Wekan did not start within ${max_wait}s at ${APP_URL}/. Check logs with: ./tester-env logs --run-id ${RUN_ID}" >&2
     return 1
 }
 
@@ -44,14 +106,14 @@ cmd_deploy() {
 # seed - Create deterministic admin account and realistic board data
 # ---------------------------------------------------------------------------
 cmd_seed() {
-    echo "==> Ensuring Wekan is responding at ${APP_URL}..."
+    echo "==> Ensuring Wekan is responding at ${APP_URL}/ ..."
     if ! curl -s -o /dev/null -w "%{http_code}" "${APP_URL}/" 2>/dev/null | grep -q "200"; then
-        echo "ERROR: Wekan is not responding. Run './tester-env deploy' first."
+        echo "ERROR: Wekan is not responding at ${APP_URL}/. Run './tester-env deploy --run-id ${RUN_ID} --port ${PORT}' first." >&2
         return 1
     fi
 
     echo "==> Loading deterministic admin user and Atlas launch board via MongoDB..."
-    docker compose -f "${COMPOSE_FILE}" exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-seed.mongodb.js")"
+    compose exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-seed.mongodb.js")"
     echo "==> Seed complete. Login: ${SEED_USERNAME} / ${SEED_PASSWORD}"
 }
 
@@ -60,49 +122,46 @@ cmd_seed() {
 # ---------------------------------------------------------------------------
 cmd_verify() {
     echo "==> Verifying deterministic seed data in MongoDB..."
-    docker compose -f "${COMPOSE_FILE}" exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-verify.mongodb.js")"
-    echo "==> Verify complete. Seeded board URL: ${APP_URL}/b/seedBoardAtlas/atlas-launch-readiness"
+    compose exec -T wekandb mongosh --quiet wekan --eval "$(cat "${SCRIPT_DIR}/scripts/wekan-verify.mongodb.js")"
+    echo "==> Verify complete. Seeded board: ${APP_URL}/b/seedBoardAtlas/atlas-launch-readiness"
 }
 
 # ---------------------------------------------------------------------------
-# reset - Full teardown: stop containers, remove volumes, clean slate
+# reset - Full teardown of the OWNED run: stop containers, remove volumes
 # ---------------------------------------------------------------------------
 cmd_reset() {
-    echo "==> Stopping and removing containers + volumes..."
-    docker compose -f "${COMPOSE_FILE}" down -v 2>/dev/null || true
-    # Also remove any orphan containers from previous runs
-    docker rm -f wekan-app wekan-db 2>/dev/null || true
-    docker volume rm wekan_wekan-db wekan_wekan-files wekan_wekan-db-dump 2>/dev/null || true
-    echo "==> Reset complete. Run 'deploy' to start fresh."
+    echo "==> Stopping and removing owned compose project ${COMPOSE_PROJECT} (containers + volumes)..."
+    compose down -v --remove-orphans 2>/dev/null || true
+    echo "==> Reset complete. Run './tester-env deploy --run-id ${RUN_ID} --port ${PORT}' to start fresh."
 }
 
 # ---------------------------------------------------------------------------
-# stop - Stop containers (preserves data volumes)
+# stop - Stop owned containers (preserves data volumes)
 # ---------------------------------------------------------------------------
 cmd_stop() {
-    echo "==> Stopping containers..."
-    docker compose -f "${COMPOSE_FILE}" stop
-    echo "==> Stopped. Data volumes preserved. Use 'deploy' to restart."
+    echo "==> Stopping owned compose project ${COMPOSE_PROJECT}..."
+    compose stop
+    echo "==> Stopped. Data volumes preserved. Use 'deploy --run-id ${RUN_ID} --port ${PORT}' to restart."
 }
 
 # ---------------------------------------------------------------------------
 # logs - Tail container logs
 # ---------------------------------------------------------------------------
 cmd_logs() {
-    docker compose -f "${COMPOSE_FILE}" logs --tail=100 -f
+    compose logs --tail=100 -f
 }
 
 # ---------------------------------------------------------------------------
-# status - Show whether the app is running and on what port
+# status - Show whether the owned app is running and on what port
 # ---------------------------------------------------------------------------
 cmd_status() {
-    echo "==> Wekan status:"
-    if docker compose -f "${COMPOSE_FILE}" ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null; then
+    echo "==> Wekan status (project ${COMPOSE_PROJECT}):"
+    if compose ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}" 2>/dev/null; then
         echo ""
-        if curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/ 2>/dev/null | grep -q "200"; then
-            echo "    App is responding at http://localhost:3000"
+        if curl -s -o /dev/null -w "%{http_code}" "${APP_URL}/" 2>/dev/null | grep -q "200"; then
+            echo "    App is responding at ${APP_URL}"
         else
-            echo "    App is NOT yet responding (may still be building)"
+            echo "    App is NOT yet responding at ${APP_URL} (may still be building)"
         fi
     else
         echo "    No containers running."
@@ -115,38 +174,87 @@ cmd_status() {
 cmd_help() {
     echo "Wekan Tester Environment CLI"
     echo ""
-    echo "Usage: ./tester-env <command>"
+    echo "Usage: ./tester-env <command> [--run-id <id>] [--port <port>]"
     echo ""
     echo "Commands:"
     echo "  deploy   Build from source, start MongoDB + Wekan, wait for app ready"
     echo "  seed     Create admin user and deterministic Atlas launch board data"
     echo "  verify   Assert seeded user, board, lists, cards, labels, checklists exist"
-    echo "  reset    Full teardown: stop containers, remove ALL volumes (clean slate)"
-    echo "  stop     Stop containers (preserves data volumes)"
+    echo "  reset    Stop owned containers, remove owned volumes (clean slate)"
+    echo "  stop     Stop owned containers (preserves data volumes)"
     echo "  logs     Tail container logs"
-    echo "  status   Show whether the app is running and responding"
+    echo "  status   Show whether the owned app is running and responding"
     echo "  help     Show this message"
     echo ""
+    echo "Options:"
+    echo "  --run-id <id>   Scope compose project/containers/volumes (default: default;"
+    echo "                    rl-env passes its run id; use only lowercase letters,"
+    echo "                    numbers, dot, underscore, dash)"
+    echo "  --port <port>   Requested host port, published to container 3000 and baked"
+    echo "                    into ROOT_URL (default: 3000 or \$PORT from rl-env)"
+    echo ""
+    echo "Environment:"
+    echo "  IMAGE_TAG   Docker image name/tag (default: tester-env-wekan:dev; set by"
+    echo "              scripts/rl-env to a content-addressed tag; never includes RUN_ID)"
+    echo "  RUN_ID      Same as --run-id when the flag is omitted"
+    echo "  PORT        Same as --port when the flag is omitted"
+    echo "  TESTER_ENV_BROWSER_ORIGIN  Runner-visible origin; when set it becomes the"
+    echo "              runtime ROOT_URL so the browser reaches its own origin"
+    echo "  TESTER_ENV_PUBLIC_ORIGIN   Launcher public HTTPS origin; same effect and"
+    echo "              takes precedence (set by scripts/rl-env --public-origin)"
+    echo ""
     echo "Credentials: admin / WekanSeedAdmin!2026 after './tester-env seed'"
-    echo "URL:         http://localhost:3000"
-    echo "Reset path:  ./tester-env reset && ./tester-env deploy && ./tester-env seed && ./tester-env verify"
+    echo "URL:         http://localhost:<port> (requested port; container stays 3000)"
+    echo "Reset path:  ./tester-env reset --run-id <id> && ./tester-env deploy --run-id <id> --port <port> && ./tester-env seed --run-id <id> --port <port> && ./tester-env verify --run-id <id> --port <port>"
 }
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-case "${1:-help}" in
-    deploy)  cmd_deploy ;;
-    seed)    cmd_seed ;;
-    verify)  cmd_verify ;;
-    reset)   cmd_reset ;;
-    stop)    cmd_stop ;;
-    logs)    cmd_logs ;;
-    status)  cmd_status ;;
-    help)    cmd_help ;;
-    *)
-        echo "Unknown command: ${1:-}"
-        cmd_help
-        exit 1
-        ;;
-esac
+main() {
+    local cmd="${1:-help}"
+    shift || true
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --run-id)
+                RUN_ID="${2:?--run-id requires a value}"
+                shift 2
+                ;;
+            --port)
+                PORT="${2:?--port requires a value}"
+                shift 2
+                ;;
+            --help|-h)
+                cmd_help
+                exit 0
+                ;;
+            *)
+                echo "Unknown option: $1" >&2
+                cmd_help
+                exit 1
+                ;;
+        esac
+    done
+
+    validate_run_id
+    validate_port
+    refresh_names
+
+    case "${cmd}" in
+        deploy)  cmd_deploy ;;
+        seed)    cmd_seed ;;
+        verify)  cmd_verify ;;
+        reset)   cmd_reset ;;
+        stop)    cmd_stop ;;
+        logs)    cmd_logs ;;
+        status)  cmd_status ;;
+        help|--help|-h) cmd_help ;;
+        *)
+            echo "Unknown command: ${cmd}" >&2
+            cmd_help
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

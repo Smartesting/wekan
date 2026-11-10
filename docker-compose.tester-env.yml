@@ -1,0 +1,34 @@
+# Tester-env overlay for the Wekan upstream docker-compose.yml.
+# Used by ./tester-env so rl-env runs honor the requested host port and run id.
+# It does NOT shadow upstream's compose file: base stays the product source of
+# truth (Mongo 7 replica set, Meteor 3.4 build path, bind mounts, all app env);
+# this file only overrides deployment coordinates per run.
+#
+# Variables are exported by ./tester-env (flags win, $PORT/$RUN_ID env fallback):
+#   HOST_PORT            requested host port (container port stays 3000)
+#   IMAGE_NAME           ${IMAGE_TAG:-tester-env-wekan:dev} (content-addressed)
+#   WEKAN_APP_CONTAINER  run-scoped app container name
+#   WEKAN_DB_CONTAINER   run-scoped db container name
+
+services:
+  wekan:
+    image: ${IMAGE_NAME:-tester-env-wekan:dev}
+    container_name: ${WEKAN_APP_CONTAINER:-tester-env-wekan-app}
+    ports: !override
+      - "${HOST_PORT:-3000}:3000"
+    environment:
+      # Runtime canonical origin: TESTER_ENV_PUBLIC_ORIGIN (launcher) or
+      # TESTER_ENV_BROWSER_ORIGIN (scripts/rl-env) when set, localhost default
+      # for manual runs. Server-generated absolute URLs and the client's DDP
+      # endpoint follow this value; it is never baked into the image key.
+      - ROOT_URL=${ROOT_URL:-http://localhost:3000}
+    labels:
+      - tester-env.project=${TESTER_ENV_PROJECT:-tester-env}
+      - tester-env.app=wekan
+      - tester-env.run_id=${TESTER_ENV_RUN_ID:-${RUN_ID:-default}}
+  wekandb:
+    container_name: ${WEKAN_DB_CONTAINER:-tester-env-wekan-db}
+    labels:
+      - tester-env.project=${TESTER_ENV_PROJECT:-tester-env}
+      - tester-env.app=wekan
+      - tester-env.run_id=${TESTER_ENV_RUN_ID:-${RUN_ID:-default}}
